@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 from src import forecast_api as api
 from src.streaming_support import prepare_consumer
+from src.synoptic_stream import SynopticDerivedProducer
 
 
 @pytest.fixture
@@ -54,15 +55,31 @@ def test_http_validation_and_not_found(forecast_api, source):
         assert http.post("/streams/create", params={"consumption_method_ids": source["id"], "filter_semantics": "unparseable natural language"}).status_code == 422
 
 
-def test_http_existing_websocket_resource_returns_501(forecast_api, catalog):
-    definition = {"type": "websocket", "name": "feed", "description": "Synoptic feed", "config": {"url": "wss://example.test/feed"}}
-    catalog.register_general_dataset({"name": "ws-sensor", "resources": [
-        {"id": "ws-source", "name": "feed", "format": "websocket", "description": json.dumps(definition)},
+@pytest.mark.parametrize("source_type, config, handler", [
+    ("websocket", {"url": "wss://example.test/feed"}, "_consume_websocket_source"),
+    ("api_stream", {"url": "https://example.test/events"}, "_consume_api_stream_source"),
+    ("stream", {"url": "https://api.synopticdata.com/v2/stations/latest?stid=QUTTC", "poll_interval_s": 300},
+     "_consume_synoptic_latest"),
+])
+def test_http_creates_derived_stream_from_existing_feed(forecast_api, catalog, monkeypatch, source_type, config, handler):
+    from scidx_streaming_v2.streams.creation import common
+
+    started_handlers = []
+
+    def start_producer(producer):
+        started_handlers.extend(producer._handler_for_source(source).__name__ for source in producer.sources)
+
+    monkeypatch.setattr(common, "_start_producer", start_producer)
+    monkeypatch.setattr(SynopticDerivedProducer, "start_background", start_producer)
+    definition = {"type": source_type, "name": "feed", "description": "Synoptic feed", "config": config}
+    catalog.register_general_dataset({"name": "feed-sensor", "resources": [
+        {"id": "feed-source", "name": "feed", "format": source_type, "description": json.dumps(definition)},
     ]})
     with TestClient(forecast_api.app) as http:
-        response = http.post("/streams/create", params={"consumption_method_ids": "ws-source"})
-        assert response.status_code == 501
-        assert "websocket" in response.json()["detail"]
+        response = http.post("/streams/create", params={"consumption_method_ids": "feed-source"})
+        assert response.status_code == 200, response.text
+        assert response.json()["topic"]
+    assert started_handlers == [handler]
 
 
 @pytest.mark.parametrize("kind", ["prediction", "hotspot"])

@@ -34,8 +34,9 @@ from scidx_streaming_v2 import StreamingClient
 import logging
 
 from src.streaming_support import (
-    MessageInbox, prepare_consumer, register_dataset_resources, resource_selectors,
+    MessageInbox, prepare_consumer, register_dataset_resources, stream_selection,
 )
+from src.synoptic_stream import create_synoptic_stream
 from src.air_quality_workflow_service import AirQualityWorkflowService
 
 app = FastAPI(title="Forecast Service", version="1.0")
@@ -2038,27 +2039,33 @@ async def create_stream(
 
     resolved_server, client, streaming = await asyncio.to_thread(_create_clients, server=server)
     try:
-        selectors = await asyncio.to_thread(
-            resource_selectors, client, method_ids, server=resolved_server, dataset_names=dataset_names,
+        selectors, use_synoptic_poller = await asyncio.to_thread(
+            stream_selection, client, method_ids, server=resolved_server, dataset_names=dataset_names,
         )
         filters = streaming.compile_filters(filter_semantics or [])
     except (ValueError, TypeError) as ex:
         raise HTTPException(status_code=422, detail=str(ex)) from ex
     try:
-        stream_result = await streaming.acreate_stream(
-            resources=selectors, filters=filters, server=resolved_server,
-        )
+        if use_synoptic_poller:
+            topic = await asyncio.to_thread(
+                create_synoptic_stream, streaming, selectors, filters=filters, server=resolved_server,
+            )
+        else:
+            stream_result = await streaming.acreate_stream(
+                resources=selectors, filters=filters, server=resolved_server,
+            )
+            topic = stream_result.topic
     except NotImplementedError as ex:
         raise HTTPException(status_code=501, detail=f"Source ingestion is unavailable in streaming_v2: {ex}") from ex
     except Exception as ex:
         raise HTTPException(status_code=500, detail=f"Stream creation failed: {ex}") from ex
 
-    if not stream_result.topic:
+    if not topic:
         raise HTTPException(status_code=500, detail="Stream created but no topic was returned.")
     # Preserve the existing HTTP response contract used by the dashboard.
     return {
-        "data_stream_id": stream_result.topic,
-        "topic": stream_result.topic,
+        "data_stream_id": topic,
+        "topic": topic,
         "consumption_method_ids": method_ids,
         "server": resolved_server,
         "warnings": [],

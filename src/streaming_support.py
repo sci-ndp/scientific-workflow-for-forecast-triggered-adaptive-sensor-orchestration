@@ -13,20 +13,23 @@ from typing import Any
 
 from kafka import KafkaConsumer, TopicPartition
 from scidx_streaming_v2 import StreamingClient
+from scidx_streaming_v2.resources.utils.common import load_definition_from_resource
+
+from src.synoptic_stream import synoptic_latest_url
 
 
-def resource_selectors(
+def _stream_resources(
     client: Any,
     resource_ids: Sequence[str],
     *,
     server: str,
     dataset_names: Sequence[str] | None = None,
-) -> list[tuple[str, str]]:
-    """Translate resource UUIDs, with a search fallback for older NDP servers."""
+) -> list[tuple[tuple[str, str], Mapping[str, Any]]]:
+    """Match resource UUIDs, with a search fallback for older NDP servers."""
     identifiers = list(dict.fromkeys(resource_ids))
     if not identifiers:
         raise ValueError("At least one resource ID is required.")
-    selectors: dict[str, tuple[str, str]] = {}
+    matches: dict[str, tuple[tuple[str, str], Mapping[str, Any]]] = {}
     for resource_id in identifiers:
         try:
             resource = client.get_resource(resource_id, server=server)
@@ -34,9 +37,9 @@ def resource_selectors(
             continue
         dataset = resource.get("dataset_name") or resource.get("package_id") or resource.get("dataset_id")
         if dataset and resource.get("name"):
-            selectors[resource_id] = (str(dataset), str(resource["name"]))
+            matches[resource_id] = ((str(dataset), str(resource["name"])), resource)
 
-    if len(selectors) != len(identifiers):
+    if len(matches) != len(identifiers):
         # Some deployed endpoints support dataset search but not the newer
         # resource-by-ID route. Match exact UUIDs within their dataset records.
         # Use the same preferred/local/global scope order as v2 discovery.
@@ -49,14 +52,31 @@ def resource_selectors(
                 dataset_ref = dataset.get("name") or dataset.get("id")
                 for resource in dataset.get("resources") or []:
                     resource_id = resource.get("id")
-                    if resource_id in identifiers and resource_id not in selectors and dataset_ref and resource.get("name"):
-                        selectors[resource_id] = (str(dataset_ref), str(resource["name"]))
-            if len(selectors) == len(identifiers):
+                    if resource_id in identifiers and resource_id not in matches and dataset_ref and resource.get("name"):
+                        matches[resource_id] = ((str(dataset_ref), str(resource["name"])), resource)
+            if len(matches) == len(identifiers):
                 break
-    missing = [resource_id for resource_id in identifiers if resource_id not in selectors]
+    missing = [resource_id for resource_id in identifiers if resource_id not in matches]
     if missing:
         raise ValueError(f"Resource ID(s) not found or missing dataset/name metadata: {', '.join(missing)}")
-    return [selectors[resource_id] for resource_id in identifiers]
+    return [matches[resource_id] for resource_id in identifiers]
+
+
+def resource_selectors(
+    client: Any, resource_ids: Sequence[str], *, server: str, dataset_names: Sequence[str] | None = None,
+) -> list[tuple[str, str]]:
+    """Translate the requested IDs to the selectors SciDx accepts."""
+    return [selector for selector, _ in _stream_resources(client, resource_ids, server=server, dataset_names=dataset_names)]
+
+
+def stream_selection(
+    client: Any, resource_ids: Sequence[str], *, server: str, dataset_names: Sequence[str] | None = None,
+) -> tuple[list[tuple[str, str]], bool]:
+    resources = _stream_resources(client, resource_ids, server=server, dataset_names=dataset_names)
+    use_synoptic_poller = any(
+        synoptic_latest_url(load_definition_from_resource(resource)) for _, resource in resources
+    )
+    return [selector for selector, _ in resources], use_synoptic_poller
 
 
 def register_dataset_resources(
